@@ -436,19 +436,29 @@ class ParkingTransferSource extends TransferSource {
           'business',
           docs.map((d) => _str(d.data()['businessId'])),
         );
+        // El monto y el comprobante viven en `private/payment` (el negocio nunca los ve): una lectura por reserva de la
+        // página (máx. 20), solo mientras se mira la bandeja.
+        final payments = await Future.wait(docs.map((d) async {
+          try {
+            return (await d.reference.collection('private').doc('payment').get()).data();
+          } on FirebaseException {
+            return null;
+          }
+        }));
         return [
-          for (final d in docs)
-            _item(d.id, d.data(), _str(names[_str(d.data()['businessId'])]?['name'])),
+          for (var i = 0; i < docs.length; i++)
+            _item(docs[i].id, docs[i].data(), _str(names[_str(docs[i].data()['businessId'])]?['name']), payments[i]),
         ];
       },
     );
   }
 
-  TransferItem _item(String id, Map<String, dynamic> data, String business) {
+  TransferItem _item(String id, Map<String, dynamic> data, String business, Map<String, dynamic>? payment) {
     final plate = _str(data['plateId']);
-    final amount = _money(data['amount']);
-    final receipt = data['receipt'] is Map ? data['receipt'] as Map : null;
+    final amount = _money(payment?['amount']);
+    final receipt = payment?['receipt'] is Map ? payment!['receipt'] as Map : null;
     final reason = _str(data['rejectionReason']);
+    final pending = _str(data['status']) == 'pending_payment';
 
     return TransferItem(
       kind: kind,
@@ -458,39 +468,31 @@ class ParkingTransferSource extends TransferSource {
       amount: amount,
       cityId: _str(data['cityId']),
       createdAt: _date(data['createdAt']),
-      canResolve: _str(data['status']) == 'pending_payment',
-      confirmText:
-          '¿Verificaste en el banco la transferencia de ${_usd(amount)} (placa $plate)?',
+      // Validar una reserva de parqueadero exige verificar el cupo del convenio y el horario del parqueadero: eso se
+      // hace en el panel web. Desde el teléfono solo se consulta.
+      canResolve: false,
+      warning: pending ? 'Valida esta reserva en el panel web: ahí se verifica el cupo del parqueadero y su horario. Desde el teléfono solo puedes consultarla.' : null,
+      confirmText: '',
       receiptUrl: receipt == null ? null : _str(receipt['url']),
       receiptIsPdf: _isPdf(receipt),
       rejectionReason: reason.isEmpty ? null : reason,
       lines: [
         if (business.isNotEmpty) ('Negocio', business),
         ('Placa', plate),
-        if (_date(data['expiresAt']) != null) ('Vence', _dateTime(_date(data['expiresAt']))),
+        if (_str(data['userName']).isNotEmpty) ('Conductor', _str(data['userName'])),
+        if (_date(data['holdUntil']) != null) ('Llegar antes de', _dateTime(_date(data['holdUntil']))),
       ],
     );
   }
 
+  // Las reglas ya exigen la foto de cupo y el aviso al negocio: desde la app no se valida ni se rechaza.
   @override
-  Future<void> confirm(TransferItem item) {
-    return db.collection('parking_reservations').doc(item.id).update({
-      'status': 'paid',
-      'confirmedBy': uid,
-      'confirmedAt': FieldValue.serverTimestamp(),
-    });
-  }
+  Future<void> confirm(TransferItem item) =>
+      throw const TransferException('Las reservas de parqueadero se validan en el panel web.');
 
   @override
-  Future<void> reject(TransferItem item, String reason) {
-    final clean = cleanedReason(reason);
-    return db.collection('parking_reservations').doc(item.id).update({
-      'status': 'rejected',
-      'rejectionReason': clean,
-      'confirmedBy': uid,
-      'confirmedAt': FieldValue.serverTimestamp(),
-    });
-  }
+  Future<void> reject(TransferItem item, String reason) =>
+      throw const TransferException('Las reservas de parqueadero se validan en el panel web.');
 }
 
 // ── Pagos de tickets de eventos (contrato_eventos.md §5) ───────────────
